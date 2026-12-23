@@ -293,15 +293,15 @@ def _attach_comp_meta_to_summary(
             m_room = re.search(r"(\d+)\s*실", note)
             open_s = m_open.group(1) if m_open else ""
             room_s = f"{m_room.group(1)}실" if m_room else ""
-            for col_name in ("구글매칭명", "입력숙소명"):
-                nm = _clean_hotel_key(str(r.get(col_name) or ""))
-                if nm:
-                    cur = meta_map.get(nm, {"영업시작일": "-", "객실수": "-"})
-                    if cur["영업시작일"] == "-" and open_s:
-                        cur["영업시작일"] = open_s
-                    if cur["객실수"] == "-" and room_s:
-                        cur["객실수"] = room_s
-                    meta_map[nm] = cur
+            if open_s or room_s:
+                for col_name in ("구글매칭명", "입력숙소명"):
+                    for nm in _name_variants(str(r.get(col_name) or "")):
+                        cur = meta_map.get(nm, {"영업시작일": "-", "객실수": "-"})
+                        if cur["영업시작일"] == "-" and open_s:
+                            cur["영업시작일"] = open_s
+                        if cur["객실수"] == "-" and room_s:
+                            cur["객실수"] = room_s
+                        meta_map[nm] = cur
 
     open_dates, room_counts = [], []
     for _, r in per_hotel_df.iterrows():
