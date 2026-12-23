@@ -206,6 +206,43 @@ def _auto_fit_excel_columns(writer: pd.ExcelWriter):
             ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 48)
 
 
+def _clean_hotel_key(name: str) -> str:
+    """숙소명에서 괄호·특수문자·공백·지역/업태 접미사를 정리한 비교 키를 생성합니다."""
+    s = re.sub(r"\([^)]*\)", "", str(name or ""))
+    return re.sub(r"[^0-9a-zA-Z가-힣]", "", s).lower()
+
+
+def _find_meta_fuzzy(query: str, meta_map: dict[str, dict]) -> dict | None:
+    """정확 일치, 부분 포함, 그리고 핵심 2글자 바이그램 유사도로 메타데이터를 찾습니다."""
+    hk = _clean_hotel_key(query)
+    if not hk:
+        return None
+    if hk in meta_map:
+        return meta_map[hk]
+    for mk, mv in meta_map.items():
+        if mk and (mk in hk or hk in mk):
+            return mv
+    strip_re = r"(호텔|호스텔|모텔|여관|게스트하우스|스테이|레지던스|관광|서울|부산|강남|성수|건대|해운대|명동|홍대|점|hotel|hostel|stay|seoul|busan|and|앤|스파)"
+    hk_core = re.sub(strip_re, "", hk)
+    if len(hk_core) >= 2:
+        h_grams = {hk_core[i : i + 2] for i in range(len(hk_core) - 1)}
+        best_mv, best_score = None, 0.0
+        for mk, mv in meta_map.items():
+            mk_core = re.sub(strip_re, "", mk)
+            if len(mk_core) < 2:
+                continue
+            if hk_core in mk_core or mk_core in hk_core:
+                return mv
+            m_grams = {mk_core[i : i + 2] for i in range(len(mk_core) - 1)}
+            score = len(h_grams & m_grams) / max(1, min(len(h_grams), len(m_grams)))
+            if score >= 0.6 and score > best_score:
+                best_score = score
+                best_mv = mv
+        if best_mv:
+            return best_mv
+    return None
+
+
 def _attach_comp_meta_to_summary(
     per_hotel_df: pd.DataFrame, comp_df: pd.DataFrame | None, tables: dict
 ) -> pd.DataFrame:
@@ -218,23 +255,29 @@ def _attach_comp_meta_to_summary(
     mois_df = tables.get("mois_df", pd.DataFrame()) if tables else pd.DataFrame()
     if not mois_df.empty:
         for _, r in mois_df.iterrows():
-            k = str(r.get("사업장명", "")).replace(" ", "").lower()
+            k = _clean_hotel_key(str(r.get("사업장명", "")))
             rc = r.get("객실수(실)")
-            meta_map[k] = {
-                "영업시작일": str(r.get("영업시작일") or "").strip() or "-",
-                "객실수": f"{int(rc)}실" if pd.notna(rc) and rc else "-",
-            }
+            if k:
+                meta_map[k] = {
+                    "영업시작일": str(r.get("영업시작일") or "").strip() or "-",
+                    "객실수": f"{int(rc)}실" if pd.notna(rc) and rc else "-",
+                }
 
-    # 2. Comp Set 비고란(개업:YYYY-MM-DD / NN실)에서 보충
+    # 2. Comp Set 비고란(개업:YYYY-MM-DD / NN실) 및 입력숙소명<->구글매칭명 연결 보충
+    alias_map: dict[str, str] = {}
     if comp_df is not None and not comp_df.empty:
         for _, r in comp_df.iterrows():
+            in_nm = str(r.get("입력숙소명") or "")
+            g_nm = str(r.get("구글매칭명") or "")
+            if in_nm and g_nm:
+                alias_map[_clean_hotel_key(g_nm)] = in_nm
             note = str(r.get("비고") or "")
             m_open = re.search(r"개업[:\s]*([0-9]{4}-[0-9]{2}-[0-9]{2})", note)
             m_room = re.search(r"(\d+)\s*실", note)
             open_s = m_open.group(1) if m_open else ""
             room_s = f"{m_room.group(1)}실" if m_room else ""
             for col_name in ("구글매칭명", "입력숙소명"):
-                nm = str(r.get(col_name) or "").replace(" ", "").lower()
+                nm = _clean_hotel_key(str(r.get(col_name) or ""))
                 if nm:
                     cur = meta_map.get(nm, {"영업시작일": "-", "객실수": "-"})
                     if cur["영업시작일"] == "-" and open_s:
@@ -245,8 +288,18 @@ def _attach_comp_meta_to_summary(
 
     open_dates, room_counts = [], []
     for _, r in per_hotel_df.iterrows():
-        hk = str(r.get("경쟁숙소", "")).replace(" ", "").lower()
-        found = meta_map.get(hk) or next((v for mk, v in meta_map.items() if mk and (mk in hk or hk in mk)), None)
+        h_name = str(r.get("경쟁숙소", ""))
+        found = _find_meta_fuzzy(h_name, meta_map)
+        if (not found or found["영업시작일"] == "-" or found["객실수"] == "-") and _clean_hotel_key(h_name) in alias_map:
+            found2 = _find_meta_fuzzy(alias_map[_clean_hotel_key(h_name)], meta_map)
+            if found2:
+                if not found:
+                    found = found2
+                else:
+                    if found["영업시작일"] == "-" and found2["영업시작일"] != "-":
+                        found["영업시작일"] = found2["영업시작일"]
+                    if found["객실수"] == "-" and found2["객실수"] != "-":
+                        found["객실수"] = found2["객실수"]
         open_dates.append(found["영업시작일"] if found else "-")
         room_counts.append(found["객실수"] if found else "-")
 

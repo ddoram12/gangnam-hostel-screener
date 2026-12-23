@@ -776,10 +776,21 @@ with tab4:
                     if not picked_disc:
                         st.warning("등록할 숙소를 먼저 선택해 주세요.")
                     else:
+                        ed_map = {row["숙소명"]: row for row in enriched_disc}
                         for d_item in disc_list:
-                            if d_item["숙소명"] in picked_disc:
-                                note_s = f"{d_item.get('숙소유형', '')} / 평점:{d_item['OTA평점'] or '-'} / 리뷰:{d_item['리뷰수'] or '-'}"
-                                upsert_comp_set_property(d_item["숙소명"], d_item["property_token"], d_item["숙소명"], note_s)
+                            nm = d_item["숙소명"]
+                            if nm in picked_disc:
+                                ed_row = ed_map.get(nm, {})
+                                parts = []
+                                if ed_row.get("오픈일") and ed_row["오픈일"] != "-":
+                                    parts.append(f"개업:{ed_row['오픈일']}")
+                                if ed_row.get("객실수") and "실" in str(ed_row["객실수"]) and "미확인" not in str(ed_row["객실수"]):
+                                    parts.append(str(ed_row["객실수"]))
+                                parts.append(d_item.get("숙소유형", ""))
+                                parts.append(f"평점:{d_item['OTA평점'] or '-'}")
+                                parts.append(f"리뷰:{d_item['리뷰수'] or '-'}")
+                                note_s = " / ".join(p for p in parts if p)
+                                upsert_comp_set_property(nm, d_item["property_token"], nm, note_s)
                         st.success(f"✅ {len(picked_disc)}개 숙소가 등록되었습니다!")
                         st.rerun()
 
