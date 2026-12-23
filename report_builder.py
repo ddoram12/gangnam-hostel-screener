@@ -380,10 +380,10 @@ def build_printable_html_report(
         piv_list = []
         if "기준인원" in comp_snap_df.columns:
             for ad_v, grp_ad in comp_snap_df.groupby("기준인원", sort=True):
-                piv = grp_ad.pivot(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)").reset_index()
+                piv = grp_ad.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first").reset_index()
                 piv_list.append(f"<h4>{int(ad_v)}인 기준 일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
         else:
-            piv = comp_snap_df.pivot(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)").reset_index()
+            piv = comp_snap_df.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first").reset_index()
             piv_list.append(f"<h4>일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
         cal_matrix_html = "".join(piv_list)
 
