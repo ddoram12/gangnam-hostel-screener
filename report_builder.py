@@ -387,7 +387,7 @@ def _format_df_for_html(df: pd.DataFrame) -> pd.DataFrame:
         c_str = str(col)
         if c_str in ("체크인일자", "수집일자", "영업시작일", "등록일", "기준인원", "객실수", "만실임박(가격급등)", "판매노출일수"):
             continue
-        is_pct_or_dec = any(k in c_str for k in ("(%)", "㎡", "평", "거리"))
+        is_pct_or_dec = any(k in c_str for k in ("(%)", "㎡", "(평)", "거리("))
 
         def _fmt_val(v):
             if pd.isna(v) or v is None or str(v).strip() in ("", "None", "nan"):
