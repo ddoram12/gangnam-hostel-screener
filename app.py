@@ -40,7 +40,7 @@ from report_builder import (
 load_dotenv()
 
 st.set_page_config(
-    page_title="서울 호스텔 시장조사 및 수지검토",
+    page_title="호스텔 시장조사 및 수지검토",
     page_icon="🏨",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -171,8 +171,8 @@ serpapi_key = get_secret("SERPAPI_KEY")
 
 st.sidebar.markdown("""
 <div class="sidebar-brand">
-    <b>🏨 서울 호스텔 시장조사 및 수지검토</b><br>
-    서울 전역 임차 컨버전 입지·경쟁·수지 통합 분석
+    <b>🏨 호스텔 시장조사 및 수지검토</b><br>
+    전국(서울·부산 등) 임차 컨버전 입지·경쟁·수지 통합 분석
 </div>
 """, unsafe_allow_html=True)
 
@@ -180,7 +180,7 @@ st.sidebar.header("📍 후보 건물 및 분석 반경")
 target_address = st.sidebar.text_input(
     "후보 건물 지번/도로명 주소",
     value="",
-    placeholder="예: 서울특별시 중구 명동2가 54-2",
+    placeholder="예: 서울 중구 명동2가 54-2 / 부산 해운대구 우동 629-6",
 )
 search_radius = st.sidebar.select_slider(
     "상권 분석 반경 (m)",
@@ -195,8 +195,8 @@ run_btn = st.sidebar.button("🔍 입지 및 용도변경 스크리닝 실행", 
 # ---------------------------------------------------------
 st.markdown("""
 <div class="hero-banner">
-    <h1>🏨 서울 호스텔 시장조사 및 수지검토</h1>
-    <p>서울 전역 건축물대장 용도변경 적격성 + 역세권·관광 POI + Google Hotels Comp Set ADR·OCC + 마스터리스 Payback 시뮬레이터</p>
+    <h1>🏨 호스텔 시장조사 및 수지검토</h1>
+    <p>전국(서울·부산 등) 건축물대장 용도변경 적격성 + 역세권·관광 POI + Google Hotels Comp Set + 마스터리스 Payback 시뮬레이터</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -221,7 +221,7 @@ if run_btn:
             gu_candidates = []
             for addr_str in [geo.get("address_name", "")] + (kakao_lodging_df["주소"].dropna().tolist() if not kakao_lodging_df.empty else []):
                 for tok in str(addr_str).split():
-                    if tok.endswith("구") and tok not in gu_candidates:
+                    if tok.endswith(("구", "시", "군")) and not tok.endswith(("특별시", "광역시", "특별자치시")) and tok not in gu_candidates:
                         gu_candidates.append(tok)
             if not gu_candidates:
                 gu_candidates = [""]
@@ -379,7 +379,12 @@ else:
 
             def _norm_addr(raw: str) -> str:
                 s = str(raw or "").split(",")[0].split("(")[0].strip()
-                for full, short in [("서울특별시", "서울"), ("부산광역시", "부산"), ("대구광역시", "대구"), ("인천광역시", "인천"), ("광주광역시", "광주"), ("대전광역시", "대전"), ("울산광역시", "울산")]:
+                for full, short in [
+                    ("서울특별시", "서울"), ("부산광역시", "부산"), ("대구광역시", "대구"),
+                    ("인천광역시", "인천"), ("광주광역시", "광주"), ("대전광역시", "대전"),
+                    ("울산광역시", "울산"), ("세종특별자치시", "세종"), ("제주특별자치도", "제주"),
+                    ("강원특별자치도", "강원"), ("전북특별자치도", "전북"),
+                ]:
                     s = s.replace(full, short)
                 return s.replace(" ", "").lower()
 
@@ -1136,7 +1141,9 @@ with tab5:
 
     sim_summary_dict = {
         "임차면적(평)": lease_py,
+        "임차계약기간(년)": lease_years,
         "임대보증금(만원)": deposit_man,
+        "월임대료_관리비(만원)": monthly_rent_man,
         "도미토리베드수": est_dorm_beds,
         "프라이빗룸실수": est_priv_rooms,
         "실판매가중평균ADR(원)": round(weighted_adr_krw, 0),
@@ -1163,7 +1170,7 @@ with tab5:
     st.download_button(
         label="전체 분석 결과(1~5번 탭 통합) 엑셀(.xlsx) 다운로드",
         data=excel_bytes,
-        file_name=f"서울_호스텔_수지검토_{datetime.date.today().strftime('%Y%m%d')}.xlsx",
+        file_name=f"호스텔_수지검토_{datetime.date.today().strftime('%Y%m%d')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
@@ -1188,7 +1195,7 @@ with st.sidebar:
     st.download_button(
         label="📥 전체 내용 저장 (Excel)",
         data=build_full_excel_bytes(_sb_ar, _sb_comp, _sb_snap, _sb_sim, _sb_brk),
-        file_name=f"서울_호스텔_전체검토_{_today_tag}.xlsx",
+        file_name=f"호스텔_전체검토_{_today_tag}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         key="sidebar_download_excel",
@@ -1196,7 +1203,7 @@ with st.sidebar:
     st.download_button(
         label="🖨️ 전체 내용 인쇄 / PDF",
         data=build_printable_html_report(_sb_ar, _sb_comp, _sb_snap, _sb_sim, _sb_brk).encode("utf-8"),
-        file_name=f"서울_호스텔_인쇄보고서_{_today_tag}.html",
+        file_name=f"호스텔_인쇄보고서_{_today_tag}.html",
         mime="text/html",
         width="stretch",
         key="sidebar_download_print_html",

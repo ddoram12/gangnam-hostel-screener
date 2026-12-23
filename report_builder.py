@@ -5,7 +5,7 @@ import pandas as pd
 
 
 def compute_per_hotel_summary(snap_df: pd.DataFrame) -> pd.DataFrame:
-    """가격 캘린더 스냅샷에서 숙소별·기준인원별 평일·주말 ADR과 추정 OCC 요약 표를 생성합니다."""
+    """가격 캘린더 스냅샷에서 숙소별·기준인원별 평일·주말 ADR과 전량마감률·만실임박 요약 표를 생성합니다."""
     if snap_df is None or snap_df.empty:
         return pd.DataFrame()
     group_cols = ["경쟁숙소", "기준인원"] if "기준인원" in snap_df.columns else ["경쟁숙소"]
@@ -21,7 +21,6 @@ def compute_per_hotel_summary(snap_df: pd.DataFrame) -> pd.DataFrame:
         h_we_adr = float(h_we_valid.mean()) if not h_we_valid.empty else (h_wd_adr * 1.35 if h_wd_adr > 0 else 0.0)
         h_wd_occ = float((h_wd["예약상태"] == "마감/미노출").mean() * 100.0) if not h_wd.empty else 0.0
         h_we_occ = float((h_we["예약상태"] == "마감/미노출").mean() * 100.0) if not h_we.empty else 0.0
-        # 평일 평균가 대비 1.8배 이상 급등한 날은 잔여 객실이 거의 없는 '만실 임박' 상태로 간주
         surge_cnt = int((grp["노출판매가(원)"].dropna() >= (h_wd_adr * 1.8)).sum()) if h_wd_adr > 0 else 0
         open_cnt = int(grp["노출판매가(원)"].notna().sum())
         row_dict = {"경쟁숙소": h_name}
@@ -39,6 +38,173 @@ def compute_per_hotel_summary(snap_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _norm_addr(raw: str) -> str:
+    s = str(raw or "").split(",")[0].split("(")[0].strip()
+    for full, short in [
+        ("서울특별시", "서울"), ("부산광역시", "부산"), ("대구광역시", "대구"),
+        ("인천광역시", "인천"), ("광주광역시", "광주"), ("대전광역시", "대전"),
+        ("울산광역시", "울산"), ("세종특별자치시", "세종"), ("제주특별자치도", "제주"),
+        ("강원특별자치도", "강원"), ("전북특별자치도", "전북"),
+    ]:
+        s = s.replace(full, short)
+    return s.replace(" ", "").lower()
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _prepare_clean_tables(analysis_result: dict | None) -> dict:
+    """1~3번 탭의 원시 데이터를 화면과 동일한 깔끔한 한글 표들로 변환합니다."""
+    if not analysis_result:
+        return {}
+
+    geo = analysis_result.get("geo", {})
+    bld = analysis_result.get("bld_data", {})
+    titles = bld.get("title", [])
+    main_t = titles[0] if titles else {}
+    tot_area = float(main_t.get("totArea") or 0)
+    septic_list = bld.get("septic", [])
+    septic_capa = sum(int(float(s.get("capaPsper") or 0)) for s in septic_list)
+    zoning_names = sorted({str(z.get("jijiguCdNm")) for z in bld.get("zoning", []) if z.get("jijiguCdNm")})
+    schools = analysis_result.get("schools_200m", [])
+
+    building_summary_df = pd.DataFrame([{
+        "지번주소": geo.get("address_name", ""),
+        "도로명주소": geo.get("road_address", ""),
+        "건물명": main_t.get("bldNm") or "건물명 미등재",
+        "현재주용도": main_t.get("mainPurpsCdNm") or "정보없음",
+        "연면적(㎡)": round(tot_area, 1),
+        "연면적(평)": round(tot_area * 0.3025, 1),
+        "층수": f"지하{main_t.get('ugrndFlrCnt') or '-'}/지상{main_t.get('grndFlrCnt') or '-'}층",
+        "승강기(대)": int(main_t.get("rideUseElvtCnt") or 0),
+        "정화조용량(인)": septic_capa if septic_capa > 0 else "하수직결/미등재",
+        "위반건축물": "위반건축물 등재(위험)" if str(main_t.get("vltnBldYn") or "0") == "1" else "미등재(정상)",
+        "반경200m학교수": len(schools),
+        "등재용도지역": ", ".join(zoning_names) if zoning_names else "미등재",
+    }])
+
+    floors = bld.get("floors", [])
+    floors_df = pd.DataFrame([{
+        "층구분": f.get("flrGbCdNm", ""),
+        "층수": f.get("flrNoNm", ""),
+        "주용도": f.get("mainPurpsCdNm", ""),
+        "기타용도": f.get("etcPurps", ""),
+        "면적(㎡)": float(f.get("area") or 0),
+        "면적(평)": round(float(f.get("area") or 0) * 0.3025, 2),
+    } for f in floors]) if floors else pd.DataFrame()
+
+    septic_df = pd.DataFrame([{
+        "형식": s.get("modeCdNm", ""),
+        "처리대상인원": s.get("capaPsper", ""),
+        "용량(㎥)": s.get("capaLube", ""),
+    } for s in septic_list]) if septic_list else pd.DataFrame()
+
+    subway_raw = analysis_result.get("subway_df", pd.DataFrame())
+    subway_df = subway_raw[["역명", "거리(m)", "예상도보(분)"]].copy() if not subway_raw.empty else pd.DataFrame()
+
+    tour_raw = analysis_result.get("tour_df", pd.DataFrame())
+    if not tour_raw.empty:
+        poi_non = tour_raw[tour_raw["contentTypeId"] != "32"]
+        poi_cols = [c for c in ["명칭", "카테고리", "거리(m)", "주소", "전화번호"] if c in poi_non.columns]
+        poi_df = poi_non[poi_cols].copy()
+    else:
+        poi_df = pd.DataFrame()
+
+    mois_t = analysis_result.get("mois_df", pd.DataFrame())
+    mois_g = analysis_result.get("mois_gen_df", pd.DataFrame())
+    mois_all = pd.concat([d for d in (mois_t, mois_g) if not d.empty], ignore_index=True) if (not mois_t.empty or not mois_g.empty) else pd.DataFrame()
+    if not mois_all.empty:
+        mois_all["_dk"] = mois_all["사업장명"].astype(str).str.replace(" ", "", regex=False).str.lower()
+        mois_all["_ha"] = mois_all["시설면적(㎡)"].notna() if "시설면적(㎡)" in mois_all.columns else False
+        mois_all = (
+            mois_all.sort_values(["거리(m)", "_ha"], ascending=[True, False])
+            .drop_duplicates(subset=["_dk"], keep="first")
+            .drop(columns=["_dk", "_ha"], errors="ignore")
+            .reset_index(drop=True)
+        )
+
+    kakao_raw = analysis_result.get("kakao_lodging_df", pd.DataFrame())
+    kakao_df = pd.DataFrame()
+    if not kakao_raw.empty:
+        k_disp = kakao_raw.copy().reset_index(drop=True)
+        mois_meta_map, mois_addr_map, mois_recs = {}, {}, []
+        if not mois_all.empty:
+            for _, mr in mois_all.iterrows():
+                meta = {
+                    "영업시작일": mr.get("영업시작일", ""),
+                    "객실수(실)": mr.get("객실수(실)"),
+                    "lat": mr.get("lat"),
+                    "lng": mr.get("lng"),
+                }
+                mois_recs.append(meta)
+                nm_k = str(mr["사업장명"]).replace(" ", "").lower()
+                if nm_k:
+                    mois_meta_map[nm_k] = meta
+                ad_k = _norm_addr(mr.get("도로명주소", ""))
+                if ad_k:
+                    mois_addr_map[ad_k] = meta
+
+        m_dates, m_rooms = [], []
+        for _, kr in k_disp.iterrows():
+            kn = str(kr["업소명"]).replace(" ", "").lower()
+            ka = _norm_addr(kr["주소"])
+            found = mois_meta_map.get(kn) or next((v for mk, v in mois_meta_map.items() if mk and (mk in kn or kn in mk)), None)
+            if not found and ka:
+                found = mois_addr_map.get(ka) or next((v for ma, v in mois_addr_map.items() if ka in ma or ma in ka), None)
+            if not found and mois_recs and kr.get("lat") and kr.get("lng"):
+                klat, klng = float(kr["lat"]), float(kr["lng"])
+                closest = min(
+                    (m for m in mois_recs if m.get("lat") and m.get("lng")),
+                    key=lambda m: _haversine_m(klat, klng, float(m["lat"]), float(m["lng"])),
+                    default=None,
+                )
+                if closest and _haversine_m(klat, klng, float(closest["lat"]), float(closest["lng"])) <= 35:
+                    found = closest
+            m_dates.append((found["영업시작일"] or "-") if found else "-")
+            rc = found.get("객실수(실)") if found else None
+            m_rooms.append(f"{int(rc)}실" if pd.notna(rc) and rc else "-")
+        k_disp["영업시작일(인허가)"] = m_dates
+        k_disp["객실수"] = m_rooms
+        k_cols = [c for c in ["업소명", "세부분류", "거리(m)", "영업시작일(인허가)", "객실수", "준공년월", "건물규모", "주소"] if c in k_disp.columns]
+        kakao_df = k_disp[k_cols].copy()
+
+    mois_cols = [c for c in ["사업장명", "업태구분", "영업시작일", "객실수(실)", "시설면적(㎡)", "총층수", "거리(m)", "도로명주소"] if c in mois_all.columns] if not mois_all.empty else []
+    mois_clean_df = mois_all[mois_cols].copy() if mois_cols else pd.DataFrame()
+
+    return {
+        "building_summary_df": building_summary_df,
+        "floors_df": floors_df,
+        "septic_df": septic_df,
+        "subway_df": subway_df,
+        "poi_df": poi_df,
+        "kakao_df": kakao_df,
+        "mois_df": mois_clean_df,
+        "schools": schools,
+    }
+
+
+def _auto_fit_excel_columns(writer: pd.ExcelWriter):
+    """엑셀 시트별 열 너비를 내용 길이에 맞게 자동 조정합니다."""
+    for ws in writer.sheets.values():
+        for col in ws.columns:
+            max_len = 0
+            col_letter = col[0].column_letter
+            for cell in col:
+                val = str(cell.value or "")
+                # 한글은 폭이 넓으므로 가중치 적용
+                disp_len = sum(2 if ord(ch) > 127 else 1 for ch in val)
+                if disp_len > max_len:
+                    max_len = disp_len
+            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 48)
+
+
 def build_full_excel_bytes(
     analysis_result: dict | None,
     comp_df: pd.DataFrame,
@@ -46,7 +212,8 @@ def build_full_excel_bytes(
     sim_summary: dict | None,
     breakdown_df: pd.DataFrame | None,
 ) -> bytes:
-    """1~5번 탭 전체 검토 내용을 하나의 통합 엑셀(.xlsx) 바이트로 생성합니다."""
+    """1~5번 탭 전체 검토 내용을 정제된 한글 표로 통합 엑셀(.xlsx) 바이트에 저장합니다."""
+    tables = _prepare_clean_tables(analysis_result)
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         meta_row = {
@@ -57,33 +224,24 @@ def build_full_excel_bytes(
         }
         pd.DataFrame([meta_row]).to_excel(writer, sheet_name="00_검토개요", index=False)
 
-        if analysis_result:
-            bld_data = analysis_result.get("bld_data", {})
-            titles_data = bld_data.get("title", [])
-            if titles_data:
-                pd.DataFrame([titles_data[0]]).to_excel(writer, sheet_name="01_건축물표제부", index=False)
-            floors_data = bld_data.get("floors", [])
-            if floors_data:
-                pd.DataFrame(floors_data).to_excel(writer, sheet_name="01_2_층별개요", index=False)
-            subway_df = analysis_result.get("subway_df", pd.DataFrame())
-            if not subway_df.empty:
-                subway_df.to_excel(writer, sheet_name="02_역세권분석", index=False)
-            tour_df = analysis_result.get("tour_df", pd.DataFrame())
-            if not tour_df.empty:
-                tour_df.to_excel(writer, sheet_name="02_2_관광공사POI", index=False)
-            kakao_df = analysis_result.get("kakao_lodging_df", pd.DataFrame())
-            if not kakao_df.empty:
-                kakao_df.to_excel(writer, sheet_name="03_반경내숙박_카카오", index=False)
-            mois_t = analysis_result.get("mois_df", pd.DataFrame())
-            mois_g = analysis_result.get("mois_gen_df", pd.DataFrame())
-            mois_all = pd.concat([d for d in (mois_t, mois_g) if not d.empty], ignore_index=True) if (not mois_t.empty or not mois_g.empty) else pd.DataFrame()
-            if not mois_all.empty:
-                mois_all["_dk"] = mois_all["사업장명"].astype(str).str.replace(" ", "", regex=False).str.lower()
-                mois_all = mois_all.sort_values("거리(m)").drop_duplicates(subset=["_dk"], keep="first").drop(columns=["_dk"])
-                mois_all.to_excel(writer, sheet_name="03_2_행안부인허가숙박", index=False)
+        if tables:
+            if not tables["building_summary_df"].empty:
+                tables["building_summary_df"].to_excel(writer, sheet_name="01_건축물_인허가진단", index=False)
+            if not tables["floors_df"].empty:
+                tables["floors_df"].to_excel(writer, sheet_name="01_2_층별개요", index=False)
+            if not tables["septic_df"].empty:
+                tables["septic_df"].to_excel(writer, sheet_name="01_3_오수정화시설", index=False)
+            if not tables["subway_df"].empty:
+                tables["subway_df"].to_excel(writer, sheet_name="02_역세권분석", index=False)
+            if not tables["poi_df"].empty:
+                tables["poi_df"].to_excel(writer, sheet_name="02_2_관광공사POI", index=False)
+            if not tables["kakao_df"].empty:
+                tables["kakao_df"].to_excel(writer, sheet_name="03_반경내숙박_카카오", index=False)
+            if not tables["mois_df"].empty:
+                tables["mois_df"].to_excel(writer, sheet_name="03_2_행안부인허가숙박", index=False)
 
         if comp_df is not None and not comp_df.empty:
-            comp_df.drop(columns=["property_token"], errors="ignore").to_excel(writer, sheet_name="04_CompSet_등록목록", index=False)
+            comp_df[["입력숙소명", "구글매칭명", "비고", "등록일"]].to_excel(writer, sheet_name="04_CompSet_등록목록", index=False)
         if comp_snap_df is not None and not comp_snap_df.empty:
             per_hotel_df = compute_per_hotel_summary(comp_snap_df)
             if not per_hotel_df.empty:
@@ -95,13 +253,16 @@ def build_full_excel_bytes(
         if sim_summary:
             pd.DataFrame([sim_summary]).to_excel(writer, sheet_name="06_임차수지총괄", index=False)
 
+        _auto_fit_excel_columns(writer)
+
     return output.getvalue()
 
 
-def _df_to_html(df: pd.DataFrame, max_rows: int = 25) -> str:
+def _df_to_html(df: pd.DataFrame, max_rows: int | None = None) -> str:
     if df is None or df.empty:
         return "<p class='empty'>조회된 데이터가 없습니다.</p>"
-    return df.head(max_rows).to_html(index=False, classes="report-table", border=0, na_rep="-")
+    target = df.head(max_rows) if max_rows is not None else df
+    return target.to_html(index=False, classes="report-table", border=0, na_rep="-")
 
 
 def build_printable_html_report(
@@ -111,73 +272,52 @@ def build_printable_html_report(
     sim_summary: dict | None,
     breakdown_df: pd.DataFrame | None,
 ) -> str:
-    """1~5번 탭 전체 검토 내용을 A4 인쇄 및 PDF 저장에 최적화된 HTML 보고서로 생성합니다."""
+    """1~5번 탭 전체 검토 내용을 빠짐없이 A4 인쇄 및 PDF 저장용 HTML 보고서로 생성합니다."""
     today_str = datetime.date.today().strftime("%Y-%m-%d")
+    tables = _prepare_clean_tables(analysis_result)
 
     sec1_html = "<p class='empty'>입지 스크리닝을 실행한 후 출력하시면 건축물대장·상권 데이터가 포함됩니다.</p>"
     sec2_html = "<p class='empty'>입지 스크리닝 실행 후 역세권·상권·숙박 데이터가 표시됩니다.</p>"
 
-    if analysis_result:
-        geo = analysis_result.get("geo", {})
-        addr = html.escape(str(geo.get("address_name", "")))
-        bld = analysis_result.get("bld_data", {})
-        titles = bld.get("title", [])
-        main_t = titles[0] if titles else {}
-        bld_nm = html.escape(str(main_t.get("bldNm") or "건물명 미등재"))
-        purps = html.escape(str(main_t.get("mainPurpsCdNm") or "정보없음"))
-        tot_area = float(main_t.get("totArea") or 0)
-        flr_info = f"지하{main_t.get('ugrndFlrCnt') or '-'}/지상{main_t.get('grndFlrCnt') or '-'}층"
-        vltn = "🚨 위반건축물 등재" if str(main_t.get("vltnBldYn") or "0") == "1" else "✅ 위반건축물 미등재"
-        schools = analysis_result.get("schools_200m", [])
-        school_str = f"⚠️ {len(schools)}개소 ({', '.join(s['place_name'] for s in schools)})" if schools else "✅ 반경 200m 내 학교 없음"
-        zoning = ", ".join({str(z.get("jijiguCdNm")) for z in bld.get("zoning", []) if z.get("jijiguCdNm")}) or "미등재"
-
-        floors = bld.get("floors", [])
-        flr_df = pd.DataFrame([{
-            "층구분": f.get("flrGbCdNm", ""),
-            "층수": f.get("flrNoNm", ""),
-            "주용도": f.get("mainPurpsCdNm", ""),
-            "면적(㎡)": float(f.get("area") or 0),
-            "면적(평)": round(float(f.get("area") or 0) * 0.3025, 1),
-        } for f in floors]) if floors else pd.DataFrame()
-
+    if tables:
+        b_row = tables["building_summary_df"].iloc[0]
+        schools = tables["schools"]
+        school_names = ", ".join(f"{s['place_name']}({s['distance']}m)" for s in schools) if schools else "없음"
         sec1_html = f"""
         <div class="kpi-grid">
-            <div class="kpi"><span>대상 건물</span><b>{bld_nm}</b><small>{addr}</small></div>
-            <div class="kpi"><span>현재 주용도</span><b>{purps}</b><small>{flr_info}</small></div>
-            <div class="kpi"><span>연면적</span><b>{tot_area:,.1f} ㎡</b><small>{tot_area * 0.3025:,.1f} 평</small></div>
-            <div class="kpi"><span>위반 / 학교체크</span><b>{vltn}</b><small>{html.escape(school_str)}</small></div>
+            <div class="kpi"><span>대상 건물</span><b>{html.escape(str(b_row['건물명']))}</b><small>{html.escape(str(b_row['지번주소']))}</small></div>
+            <div class="kpi"><span>현재 주용도</span><b>{html.escape(str(b_row['현재주용도']))}</b><small>{html.escape(str(b_row['층수']))} · EV {b_row['승강기(대)']}대</small></div>
+            <div class="kpi"><span>연면적 / 정화조</span><b>{b_row['연면적(㎡)']:,.1f} ㎡ ({b_row['연면적(평)']:,.1f}평)</b><small>정화조: {html.escape(str(b_row['정화조용량(인)']))}</small></div>
+            <div class="kpi"><span>위반 / 학교(200m)</span><b>{html.escape(str(b_row['위반건축물']))}</b><small>학교 {b_row['반경200m학교수']}개소 ({html.escape(school_names)})</small></div>
         </div>
-        <p class="note"><b>등재 용도지역·지구:</b> {html.escape(zoning)}</p>
-        <h4>층별 개요</h4>
-        {_df_to_html(flr_df, 20)}
+        <p class="note"><b>등재 용도지역·지구:</b> {html.escape(str(b_row['등재용도지역']))}</p>
+        <h4>층별 개요 (전체)</h4>
+        {_df_to_html(tables['floors_df'])}
+        <h4>오수정화시설 상세</h4>
+        {_df_to_html(tables['septic_df'])}
         """
 
-        subway_df = analysis_result.get("subway_df", pd.DataFrame())
-        tour_df = analysis_result.get("tour_df", pd.DataFrame())
-        poi_non = tour_df[tour_df["contentTypeId"] != "32"] if not tour_df.empty else pd.DataFrame()
-        kakao_df = analysis_result.get("kakao_lodging_df", pd.DataFrame())
-        k_cols = [c for c in ["업소명", "세부분류", "거리(m)", "준공년월", "건물규모", "주소"] if c in kakao_df.columns]
-        mois_t = analysis_result.get("mois_df", pd.DataFrame())
-        mois_g = analysis_result.get("mois_gen_df", pd.DataFrame())
-        mois_all = pd.concat([d for d in (mois_t, mois_g) if not d.empty], ignore_index=True) if (not mois_t.empty or not mois_g.empty) else pd.DataFrame()
-        if not mois_all.empty:
-            mois_all["_dk"] = mois_all["사업장명"].astype(str).str.replace(" ", "", regex=False).str.lower()
-            mois_all = mois_all.sort_values("거리(m)").drop_duplicates(subset=["_dk"], keep="first").drop(columns=["_dk"])
-        m_cols = [c for c in ["사업장명", "업태구분", "영업시작일", "객실수(실)", "거리(m)", "도로명주소"] if c in mois_all.columns]
+        sub_df = tables["subway_df"]
+        poi_df = tables["poi_df"]
+        kakao_df = tables["kakao_df"]
+        mois_df = tables["mois_df"]
+        nearest_sub = f"{sub_df.iloc[0]['역명']} ({sub_df.iloc[0]['거리(m)']}m)" if not sub_df.empty else "없음"
 
-        nearest_sub = f"{subway_df.iloc[0]['역명']} ({subway_df.iloc[0]['거리(m)']}m)" if not subway_df.empty else "없음"
         sec2_html = f"""
         <div class="kpi-grid">
             <div class="kpi"><span>최인접 지하철역</span><b>{html.escape(nearest_sub)}</b></div>
-            <div class="kpi"><span>반경 내 지하철역</span><b>{len(subway_df)} 개역</b></div>
-            <div class="kpi"><span>관광공사 집객 POI</span><b>{len(poi_non)} 건</b></div>
-            <div class="kpi"><span>반경 내 숙박업소</span><b>카카오 {len(kakao_df)} / 인허가 {len(mois_all)}</b></div>
+            <div class="kpi"><span>반경 내 지하철역</span><b>{len(sub_df)} 개역</b></div>
+            <div class="kpi"><span>관광공사 집객 POI</span><b>{len(poi_df)} 건</b></div>
+            <div class="kpi"><span>반경 내 숙박업소</span><b>카카오 {len(kakao_df)} / 인허가 {len(mois_df)}</b></div>
         </div>
-        <h4>반경 내 숙박업소 (카카오 로컬 기준 상위 15)</h4>
-        {_df_to_html(kakao_df[k_cols] if k_cols else pd.DataFrame(), 15)}
-        <h4>행안부 인허가 숙박업소 (영업시작일 · 객실수 기준 상위 15)</h4>
-        {_df_to_html(mois_all.sort_values("거리(m)")[m_cols] if m_cols else pd.DataFrame(), 15)}
+        <h4>반경 내 지하철역 접근성 (전체 {len(sub_df)}개역)</h4>
+        {_df_to_html(sub_df)}
+        <h4>반경 내 숙박업소 — 카카오 로컬 전체 ({len(kakao_df)}건)</h4>
+        {_df_to_html(kakao_df)}
+        <h4>반경 내 숙박업소 — 행안부 인허가 전체 ({len(mois_df)}건)</h4>
+        {_df_to_html(mois_df)}
+        <h4>한국관광공사 집객 POI 전체 목록 ({len(poi_df)}건)</h4>
+        {_df_to_html(poi_df)}
         """
 
     per_hotel_df = compute_per_hotel_summary(comp_snap_df) if comp_snap_df is not None else pd.DataFrame()
@@ -188,22 +328,31 @@ def build_printable_html_report(
         if "기준인원" in comp_snap_df.columns:
             for ad_v, grp_ad in comp_snap_df.groupby("기준인원", sort=True):
                 piv = grp_ad.pivot(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)").reset_index()
-                piv_list.append(f"<h4>{int(ad_v)}인 기준 일자별 판매가 (상위 14일, 원)</h4>{_df_to_html(piv, 14)}")
+                piv_list.append(f"<h4>{int(ad_v)}인 기준 일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
         else:
             piv = comp_snap_df.pivot(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)").reset_index()
-            piv_list.append(f"<h4>일자별 판매가 (상위 14일, 원)</h4>{_df_to_html(piv, 14)}")
+            piv_list.append(f"<h4>일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
         cal_matrix_html = "".join(piv_list)
 
     sec4_html = f"""
     <h4>등록된 Comp Set 목록</h4>
-    {_df_to_html(comp_disp, 15)}
+    {_df_to_html(comp_disp)}
     <h4>숙소별 평일 · 주말 ADR 및 전량마감률 · 만실임박</h4>
-    {_df_to_html(per_hotel_df, 20)}
+    {_df_to_html(per_hotel_df)}
     {cal_matrix_html}
     """
 
     sec5_html = "<p class='empty'>수지 시뮬레이터 데이터가 없습니다.</p>"
     if sim_summary:
+        sim_detail_df = pd.DataFrame([
+            {"구분": "임차면적 / 계약기간", "내용": f"{sim_summary.get('임차면적(평)', 0)}평 / {sim_summary.get('임차계약기간(년)', '-')}년"},
+            {"구분": "보증금 / 월 임대료", "내용": f"{sim_summary.get('임대보증금(만원)', 0):,.0f}만원 / {sim_summary.get('월임대료_관리비(만원)', 0):,.0f}만원"},
+            {"구분": "초기 CAPEX / 회수기간", "내용": f"{sim_summary.get('초기CAPEX(만원)', 0):,.0f}만원 / {sim_summary.get('CAPEX회수기간(년)', 0)}년"},
+            {"구분": "객실 구성", "내용": f"도미토리 {sim_summary.get('도미토리베드수', 0)}베드 + 프라이빗룸 {sim_summary.get('프라이빗룸실수', 0)}실"},
+            {"구분": "월 총매출 / 순매출(OTA후)", "내용": f"{sim_summary.get('월총매출(만원)', 0):,.1f}만원 / {sim_summary.get('월순매출_OTA차감후(만원)', 0):,.1f}만원"},
+            {"구분": "월 총운영비(임대·인건·변동)", "내용": f"{sim_summary.get('월총운영비(만원)', 0):,.1f}만원"},
+            {"구분": "월 영업현금흐름(EBITDA)", "내용": f"{sim_summary.get('월영업현금흐름_EBITDA(만원)', 0):,.1f}만원 (BEP 가동률 {sim_summary.get('BEP가동률(%)', 0)}%)"},
+        ])
         sec5_html = f"""
         <div class="kpi-grid">
             <div class="kpi"><span>객실 구성</span><b>도미 {sim_summary.get('도미토리베드수', 0)}베드 + 프라이빗 {sim_summary.get('프라이빗룸실수', 0)}실</b><small>임차 {sim_summary.get('임차면적(평)', 0)}평</small></div>
@@ -211,15 +360,17 @@ def build_printable_html_report(
             <div class="kpi"><span>월 총매출 / 순매출</span><b>{sim_summary.get('월총매출(만원)', 0):,.0f} 만원</b><small>OTA 후 {sim_summary.get('월순매출_OTA차감후(만원)', 0):,.0f} 만원</small></div>
             <div class="kpi"><span>월 EBITDA / 회수기간</span><b>{sim_summary.get('월영업현금흐름_EBITDA(만원)', 0):,.0f} 만원</b><small>Payback {sim_summary.get('CAPEX회수기간(년)', 0)}년 (CAPEX {sim_summary.get('초기CAPEX(만원)', 0):,.0f}만)</small></div>
         </div>
+        <h4>임대차 및 수지 총괄 요약</h4>
+        {_df_to_html(sim_detail_df)}
         <h4>상품별 · 요일별 매출 기여도</h4>
-        {_df_to_html(breakdown_df if breakdown_df is not None else pd.DataFrame(), 10)}
+        {_df_to_html(breakdown_df if breakdown_df is not None else pd.DataFrame())}
         """
 
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
-<title>서울 호스텔 시장조사 및 수지검토 보고서 ({today_str})</title>
+<title>호스텔 시장조사 및 수지검토 보고서 ({today_str})</title>
 <style>
   body {{ font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; color: #0F172A; margin: 24px; line-height: 1.5; }}
   .toolbar {{ background: #EFF6FF; border: 1px solid #BFDBFE; padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center; }}
@@ -228,7 +379,7 @@ def build_printable_html_report(
   .header h1 {{ margin: 0; font-size: 20px; }}
   .header p {{ margin: 4px 0 0; font-size: 12px; color: #DBEAFE; }}
   h2 {{ font-size: 16px; border-left: 4px solid #2563EB; padding-left: 10px; margin-top: 24px; color: #1E3A8A; }}
-  h4 {{ font-size: 13px; margin: 12px 0 6px; color: #334155; }}
+  h4 {{ font-size: 13px; margin: 14px 0 6px; color: #334155; }}
   .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0; }}
   .kpi {{ border: 1px solid #CBD5E1; border-radius: 8px; padding: 10px 12px; background: #F8FAFC; }}
   .kpi span {{ display: block; font-size: 11px; color: #64748B; }}
@@ -244,6 +395,7 @@ def build_printable_html_report(
     body {{ margin: 10mm; }}
     h2 {{ page-break-after: avoid; }}
     .kpi-grid {{ page-break-inside: avoid; }}
+    tr {{ page-break-inside: avoid; }}
   }}
 </style>
 </head>
@@ -253,17 +405,17 @@ def build_printable_html_report(
     <button class="print-btn" onclick="window.print()">🖨️ 인쇄 / PDF로 저장</button>
   </div>
   <div class="header">
-    <h1>🏨 서울 호스텔 시장조사 및 수지검토 통합 보고서</h1>
-    <p>작성일자: {today_str} | 건축물대장 인허가 · 상권/숙박 · Comp Set · 마스터리스 수지 종합</p>
+    <h1>🏨 호스텔 시장조사 및 수지검토 통합 보고서</h1>
+    <p>작성일자: {today_str} | 건축물대장 인허가 · 상권/숙박 전체 · Comp Set · 마스터리스 수지 종합</p>
   </div>
 
   <h2>1. 용도변경 인허가 · 물리적 진단</h2>
   {sec1_html}
 
-  <h2>2. 역세권 · 상권 및 반경 내 경쟁 숙박</h2>
+  <h2>2. 역세권 · 상권 및 반경 내 경쟁 숙박 (전체)</h2>
   {sec2_html}
 
-  <h2>3. 직접 경쟁군(Comp Set) ADR · 추정 OCC</h2>
+  <h2>3. 직접 경쟁군(Comp Set) ADR · 전량마감률 · 일자별 판매가</h2>
   {sec4_html}
 
   <h2>4. 임차(마스터리스) 정밀 수지 검토</h2>
