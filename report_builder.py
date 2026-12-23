@@ -207,24 +207,41 @@ def _auto_fit_excel_columns(writer: pd.ExcelWriter):
 
 
 def _clean_hotel_key(name: str) -> str:
-    """숙소명에서 괄호·특수문자·공백·지역/업태 접미사를 정리한 비교 키를 생성합니다."""
-    s = re.sub(r"\([^)]*\)", "", str(name or ""))
-    return re.sub(r"[^0-9a-zA-Z가-힣]", "", s).lower()
+    """숙소명에서 괄호 기호·특수문자·공백을 제거하되 괄호 안 핵심 상호는 유지합니다."""
+    return re.sub(r"[^0-9a-zA-Z가-힣]", "", str(name or "")).lower()
+
+
+def _name_variants(name: str) -> list[str]:
+    """원본, 괄호 제거 버전, 괄호 내부 텍스트까지 비교 후보 목록으로 생성합니다."""
+    raw = str(name or "")
+    variants = [_clean_hotel_key(raw)]
+    no_paren = _clean_hotel_key(re.sub(r"\([^)]*\)", "", raw))
+    if no_paren:
+        variants.append(no_paren)
+    for inner in re.findall(r"\(([^)]*)\)", raw):
+        ik = _clean_hotel_key(inner)
+        if ik:
+            variants.append(ik)
+    return list(dict.fromkeys([v for v in variants if len(v) >= 2]))
 
 
 def _find_meta_fuzzy(query: str, meta_map: dict[str, dict]) -> dict | None:
-    """정확 일치, 부분 포함, 그리고 핵심 2글자 바이그램 유사도로 메타데이터를 찾습니다."""
-    hk = _clean_hotel_key(query)
-    if not hk:
+    """정확 일치, 괄호 안 상호 포함, 핵심 2글자 바이그램 유사도로 메타데이터를 찾습니다."""
+    q_variants = _name_variants(query)
+    if not q_variants:
         return None
-    if hk in meta_map:
-        return meta_map[hk]
-    for mk, mv in meta_map.items():
-        if mk and (mk in hk or hk in mk):
-            return mv
-    strip_re = r"(호텔|호스텔|모텔|여관|게스트하우스|스테이|레지던스|관광|서울|부산|강남|성수|건대|해운대|명동|홍대|점|hotel|hostel|stay|seoul|busan|and|앤|스파)"
-    hk_core = re.sub(strip_re, "", hk)
-    if len(hk_core) >= 2:
+    for qk in q_variants:
+        if qk in meta_map:
+            return meta_map[qk]
+    for qk in q_variants:
+        for mk, mv in meta_map.items():
+            if mk and (mk in qk or qk in mk):
+                return mv
+    strip_re = r"(호텔|호스텔|모텔|여관|게스트하우스|스테이|레지던스|관광|주식회사|주|서울|부산|강남|성수|건대|해운대|명동|홍대|점|hotel|hostel|stay|seoul|busan|and|앤|스파|프리미어|베니키아)"
+    for qk in q_variants:
+        hk_core = re.sub(strip_re, "", qk)
+        if len(hk_core) < 2:
+            continue
         h_grams = {hk_core[i : i + 2] for i in range(len(hk_core) - 1)}
         best_mv, best_score = None, 0.0
         for mk, mv in meta_map.items():
@@ -251,17 +268,17 @@ def _attach_comp_meta_to_summary(
         return per_hotel_df
 
     meta_map: dict[str, dict] = {}
-    # 1. 행안부 인허가 테이블에서 수집
+    # 1. 행안부 인허가 테이블에서 수집 (원본명 + 괄호 안 상호명 모두 등록)
     mois_df = tables.get("mois_df", pd.DataFrame()) if tables else pd.DataFrame()
     if not mois_df.empty:
         for _, r in mois_df.iterrows():
-            k = _clean_hotel_key(str(r.get("사업장명", "")))
             rc = r.get("객실수(실)")
-            if k:
-                meta_map[k] = {
-                    "영업시작일": str(r.get("영업시작일") or "").strip() or "-",
-                    "객실수": f"{int(rc)}실" if pd.notna(rc) and rc else "-",
-                }
+            meta_entry = {
+                "영업시작일": str(r.get("영업시작일") or "").strip() or "-",
+                "객실수": f"{int(rc)}실" if pd.notna(rc) and rc else "-",
+            }
+            for vk in _name_variants(str(r.get("사업장명", ""))):
+                meta_map[vk] = meta_entry
 
     # 2. Comp Set 비고란(개업:YYYY-MM-DD / NN실) 및 입력숙소명<->구글매칭명 연결 보충
     alias_map: dict[str, str] = {}
@@ -367,14 +384,17 @@ def _format_df_for_html(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     for col in out.columns:
         c_str = str(col)
-        if c_str in ("체크인일자", "수집일자", "영업시작일", "등록일", "기준인원"):
+        if c_str in ("체크인일자", "수집일자", "영업시작일", "등록일", "기준인원", "객실수", "만실임박(가격급등)", "판매노출일수"):
             continue
-        if pd.api.types.is_numeric_dtype(out[col]):
-            # 퍼센트/소수점 1자리 항목은 소수점 유지 + 천단위 콤마, 원화/정수 항목은 정수 + 천단위 콤마
-            if any(k in c_str for k in ("(%)", "㎡", "평", "거리")):
-                out[col] = out[col].apply(lambda v: f"{v:,.1f}" if pd.notna(v) else "-")
-            else:
-                out[col] = out[col].apply(lambda v: f"{int(round(v)):,}" if pd.notna(v) else "-")
+        is_pct_or_dec = any(k in c_str for k in ("(%)", "㎡", "평", "거리"))
+        def _fmt_val(v):
+            if pd.isna(v) or v is None or str(v).strip() in ("", "None", "nan"):
+                return "-"
+            if isinstance(v, (int, float)):
+                return f"{v:,.1f}" if is_pct_or_dec else f"{int(round(v)):,}"
+            return v
+        if pd.api.types.is_numeric_dtype(out[col]) or out[col].apply(lambda x: isinstance(x, (int, float)) or pd.isna(x)).all():
+            out[col] = out[col].apply(_fmt_val)
     return out
 
 

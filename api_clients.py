@@ -352,7 +352,7 @@ def _request_mois_page_with_retry(url: str, params: dict, retries: int = 3) -> d
 
 @st.cache_data(ttl=3600)
 def fetch_mois_tourist_lodging(
-    lat: float, lng: float, radius: int, data_key: str, sigungu_name: str = "", max_pages: int = 5
+    lat: float, lng: float, radius: int, data_key: str, sigungu_name: str = "", max_pages: int = 10
 ) -> pd.DataFrame:
     """행정안전부 관광숙박업 인허가 데이터를 조회해 반경 내 영업 중 업소를 필터링합니다."""
     url = "https://apis.data.go.kr/1741000/tourist_accommodations/info"
@@ -438,7 +438,7 @@ def fetch_mois_tourist_lodging(
 
 @st.cache_data(ttl=3600)
 def fetch_mois_general_lodging(
-    lat: float, lng: float, radius: int, data_key: str, sigungu_name: str = "", max_pages: int = 5
+    lat: float, lng: float, radius: int, data_key: str, sigungu_name: str = "", max_pages: int = 10
 ) -> pd.DataFrame:
     """행정안전부 일반 숙박업(lodgings) 인허가 데이터를 조회해 반경 내 영업 중 업소를 필터링합니다."""
     url = "https://apis.data.go.kr/1741000/lodgings/info"
