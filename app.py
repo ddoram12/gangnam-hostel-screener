@@ -955,7 +955,7 @@ with tab4:
                         s4.metric(f"{ad_cnt}인 주말 전량마감률", f"{m_we_o:.1f} %")
 
                         st.markdown(f"##### {ad_cnt}인 기준 체크인 일자별 판매가 매트릭스 (원)")
-                        piv = sub_df.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first")
+                        piv = sub_df.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first", dropna=False)
                         piv = piv.apply(pd.to_numeric, errors="coerce")
                         st.dataframe(piv.style.format("{:,.0f}", na_rep="매진/미판매"), width="stretch")
 

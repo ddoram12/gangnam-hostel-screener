@@ -309,11 +309,28 @@ def build_full_excel_bytes(
     return output.getvalue()
 
 
+def _format_df_for_html(df: pd.DataFrame) -> pd.DataFrame:
+    """HTML 표 출력 전 금액 및 숫자 컬럼에 천 단위 콤마(,)를 적용합니다."""
+    out = df.copy()
+    for col in out.columns:
+        c_str = str(col)
+        if c_str in ("체크인일자", "수집일자", "영업시작일", "등록일", "기준인원"):
+            continue
+        if pd.api.types.is_numeric_dtype(out[col]):
+            # 퍼센트/소수점 1자리 항목은 소수점 유지 + 천단위 콤마, 원화/정수 항목은 정수 + 천단위 콤마
+            if any(k in c_str for k in ("(%)", "㎡", "평", "거리")):
+                out[col] = out[col].apply(lambda v: f"{v:,.1f}" if pd.notna(v) else "-")
+            else:
+                out[col] = out[col].apply(lambda v: f"{int(round(v)):,}" if pd.notna(v) else "-")
+    return out
+
+
 def _df_to_html(df: pd.DataFrame, max_rows: int | None = None) -> str:
     if df is None or df.empty:
         return "<p class='empty'>조회된 데이터가 없습니다.</p>"
     target = df.head(max_rows) if max_rows is not None else df
-    return target.to_html(index=False, classes="report-table", border=0, na_rep="-")
+    formatted = _format_df_for_html(target)
+    return formatted.to_html(index=False, classes="report-table", border=0, na_rep="-")
 
 
 def build_printable_html_report(
@@ -376,20 +393,43 @@ def build_printable_html_report(
     ) if comp_snap_df is not None else pd.DataFrame()
     comp_disp = comp_df[["입력숙소명", "구글매칭명", "비고"]] if (comp_df is not None and not comp_df.empty) else pd.DataFrame()
     cal_matrix_html = ""
+    avg_kpi_html = ""
     if comp_snap_df is not None and not comp_snap_df.empty:
+        avg_cards = []
         piv_list = []
         if "기준인원" in comp_snap_df.columns:
             for ad_v, grp_ad in comp_snap_df.groupby("기준인원", sort=True):
-                piv = grp_ad.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first").reset_index()
-                piv_list.append(f"<h4>{int(ad_v)}인 기준 일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
+                wd_g = grp_ad[grp_ad["요일구분"] == "평일(일~목)"]
+                we_g = grp_ad[grp_ad["요일구분"] == "주말(금·토)"]
+                wd_v = wd_g["노출판매가(원)"].dropna()
+                we_v = we_g["노출판매가(원)"].dropna()
+                wd_a = float(wd_v.mean()) if not wd_v.empty else 0.0
+                we_a = float(we_v.mean()) if not we_v.empty else (wd_a * 1.35 if wd_a > 0 else 0.0)
+                wd_o = float((wd_g["예약상태"] == "마감/미노출").mean() * 100.0) if not wd_g.empty else 0.0
+                we_o = float((we_g["예약상태"] == "마감/미노출").mean() * 100.0) if not we_g.empty else 0.0
+                avg_cards.append(
+                    f'<div class="kpi"><span>{int(ad_v)}인 전체 평균</span>'
+                    f'<b>평일 {wd_a:,.0f}원 / 주말 {we_a:,.0f}원</b>'
+                    f'<small>전량마감 평일 {wd_o:.1f}% · 주말 {we_o:.1f}%</small></div>'
+                )
+                piv = grp_ad.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first", dropna=False)
+                for col in piv.columns:
+                    piv[col] = pd.to_numeric(piv[col], errors="coerce").apply(lambda v: f"{int(round(v)):,}" if pd.notna(v) else "매진/미판매")
+                piv_list.append(f"<h4>{int(ad_v)}인 기준 일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv.reset_index())}")
         else:
-            piv = comp_snap_df.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first").reset_index()
-            piv_list.append(f"<h4>일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv)}")
+            piv = comp_snap_df.pivot_table(index="체크인일자", columns="경쟁숙소", values="노출판매가(원)", aggfunc="first", dropna=False)
+            for col in piv.columns:
+                piv[col] = pd.to_numeric(piv[col], errors="coerce").apply(lambda v: f"{int(round(v)):,}" if pd.notna(v) else "매진/미판매")
+            piv_list.append(f"<h4>일자별 판매가 매트릭스 (전체, 원)</h4>{_df_to_html(piv.reset_index())}")
+        if avg_cards:
+            avg_kpi_html = f'<div class="kpi-grid">{"".join(avg_cards)}</div>'
         cal_matrix_html = "".join(piv_list)
 
     sec4_html = f"""
     <h4>등록된 Comp Set 목록</h4>
     {_df_to_html(comp_disp)}
+    <h4>인원 기준별 전체 평균 ADR · 전량마감률</h4>
+    {avg_kpi_html or "<p class='empty'>수집된 데이터가 없습니다.</p>"}
     <h4>숙소별 평일 · 주말 ADR 및 전량마감률 · 만실임박</h4>
     {_df_to_html(per_hotel_df)}
     {cal_matrix_html}
