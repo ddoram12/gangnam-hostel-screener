@@ -1,5 +1,6 @@
 import datetime
 import html
+import numbers
 import re
 from io import BytesIO
 import pandas as pd
@@ -387,13 +388,16 @@ def _format_df_for_html(df: pd.DataFrame) -> pd.DataFrame:
         if c_str in ("체크인일자", "수집일자", "영업시작일", "등록일", "기준인원", "객실수", "만실임박(가격급등)", "판매노출일수"):
             continue
         is_pct_or_dec = any(k in c_str for k in ("(%)", "㎡", "평", "거리"))
+
         def _fmt_val(v):
             if pd.isna(v) or v is None or str(v).strip() in ("", "None", "nan"):
                 return "-"
-            if isinstance(v, (int, float)):
-                return f"{v:,.1f}" if is_pct_or_dec else f"{int(round(v)):,}"
+            if isinstance(v, numbers.Number) and not isinstance(v, bool):
+                return f"{float(v):,.1f}" if is_pct_or_dec else f"{int(round(float(v))):,}"
             return v
-        if pd.api.types.is_numeric_dtype(out[col]) or out[col].apply(lambda x: isinstance(x, (int, float)) or pd.isna(x)).all():
+
+        has_num = out[col].apply(lambda x: isinstance(x, numbers.Number) and not isinstance(x, bool) and pd.notna(x)).any()
+        if pd.api.types.is_numeric_dtype(out[col]) or has_num:
             out[col] = out[col].apply(_fmt_val)
     return out
 
