@@ -1,5 +1,6 @@
 import datetime
 import html
+import re
 from io import BytesIO
 import pandas as pd
 
@@ -205,6 +206,56 @@ def _auto_fit_excel_columns(writer: pd.ExcelWriter):
             ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 48)
 
 
+def _attach_comp_meta_to_summary(
+    per_hotel_df: pd.DataFrame, comp_df: pd.DataFrame | None, tables: dict
+) -> pd.DataFrame:
+    """Comp Set 숙소별 요약 표에 영업시작일과 객실수 컬럼을 추가합니다."""
+    if per_hotel_df is None or per_hotel_df.empty:
+        return per_hotel_df
+
+    meta_map: dict[str, dict] = {}
+    # 1. 행안부 인허가 테이블에서 수집
+    mois_df = tables.get("mois_df", pd.DataFrame()) if tables else pd.DataFrame()
+    if not mois_df.empty:
+        for _, r in mois_df.iterrows():
+            k = str(r.get("사업장명", "")).replace(" ", "").lower()
+            rc = r.get("객실수(실)")
+            meta_map[k] = {
+                "영업시작일": str(r.get("영업시작일") or "").strip() or "-",
+                "객실수": f"{int(rc)}실" if pd.notna(rc) and rc else "-",
+            }
+
+    # 2. Comp Set 비고란(개업:YYYY-MM-DD / NN실)에서 보충
+    if comp_df is not None and not comp_df.empty:
+        for _, r in comp_df.iterrows():
+            note = str(r.get("비고") or "")
+            m_open = re.search(r"개업[:\s]*([0-9]{4}-[0-9]{2}-[0-9]{2})", note)
+            m_room = re.search(r"(\d+)\s*실", note)
+            open_s = m_open.group(1) if m_open else ""
+            room_s = f"{m_room.group(1)}실" if m_room else ""
+            for col_name in ("구글매칭명", "입력숙소명"):
+                nm = str(r.get(col_name) or "").replace(" ", "").lower()
+                if nm:
+                    cur = meta_map.get(nm, {"영업시작일": "-", "객실수": "-"})
+                    if cur["영업시작일"] == "-" and open_s:
+                        cur["영업시작일"] = open_s
+                    if cur["객실수"] == "-" and room_s:
+                        cur["객실수"] = room_s
+                    meta_map[nm] = cur
+
+    open_dates, room_counts = [], []
+    for _, r in per_hotel_df.iterrows():
+        hk = str(r.get("경쟁숙소", "")).replace(" ", "").lower()
+        found = meta_map.get(hk) or next((v for mk, v in meta_map.items() if mk and (mk in hk or hk in mk)), None)
+        open_dates.append(found["영업시작일"] if found else "-")
+        room_counts.append(found["객실수"] if found else "-")
+
+    out = per_hotel_df.copy()
+    out.insert(1, "영업시작일", open_dates)
+    out.insert(2, "객실수", room_counts)
+    return out
+
+
 def build_full_excel_bytes(
     analysis_result: dict | None,
     comp_df: pd.DataFrame,
@@ -243,7 +294,7 @@ def build_full_excel_bytes(
         if comp_df is not None and not comp_df.empty:
             comp_df[["입력숙소명", "구글매칭명", "비고", "등록일"]].to_excel(writer, sheet_name="04_CompSet_등록목록", index=False)
         if comp_snap_df is not None and not comp_snap_df.empty:
-            per_hotel_df = compute_per_hotel_summary(comp_snap_df)
+            per_hotel_df = _attach_comp_meta_to_summary(compute_per_hotel_summary(comp_snap_df), comp_df, tables)
             if not per_hotel_df.empty:
                 per_hotel_df.to_excel(writer, sheet_name="04_2_CompSet_숙소별요약", index=False)
             comp_snap_df.to_excel(writer, sheet_name="04_3_CompSet_가격캘린더", index=False)
@@ -320,7 +371,9 @@ def build_printable_html_report(
         {_df_to_html(poi_df)}
         """
 
-    per_hotel_df = compute_per_hotel_summary(comp_snap_df) if comp_snap_df is not None else pd.DataFrame()
+    per_hotel_df = _attach_comp_meta_to_summary(
+        compute_per_hotel_summary(comp_snap_df), comp_df, tables
+    ) if comp_snap_df is not None else pd.DataFrame()
     comp_disp = comp_df[["입력숙소명", "구글매칭명", "비고"]] if (comp_df is not None and not comp_df.empty) else pd.DataFrame()
     cal_matrix_html = ""
     if comp_snap_df is not None and not comp_snap_df.empty:
